@@ -1,8 +1,10 @@
+import { appendAnswerImages } from "./quest-rich.js";
+import { getStorage } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-storage.js";
 import { collection, doc, getFirestore, onSnapshot, query, runTransaction, serverTimestamp, where } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
 import { auth } from "./firebase.js";
 import { requireUser } from "./protected.js";
 
-const db = getFirestore(auth.app);
+const db = getFirestore(auth.app), storage = getStorage(auth.app);
 const $ = id => document.getElementById(id);
 const section = $("student-record-body").closest("details");
 const dialog = $("record-dialog");
@@ -201,6 +203,7 @@ function renderAnswers() {
     else richText(value, answer.type === "mcq"
       ? (sameVersion ? `${String.fromCharCode(65 + answer.choiceIndex)}. ${question.options[answer.choiceIndex]}` : `Option ${String.fromCharCode(65 + answer.choiceIndex)} (earlier question version)`)
       : answer.text);
+    if (answer?.type === "short") appendAnswerImages(value, storage, student.id, question.id, answer.imageIds);
     box.append(value); article.append(box);
     if (current && !sameVersion) article.append(node("p", "This question was updated after submission. The submitted answer and any marks still count.", "field-hint"));
     const timestamp = answer?.updatedAt?.toDate?.();

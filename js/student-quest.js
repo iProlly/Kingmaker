@@ -1,9 +1,10 @@
-import { richText, isChoiceQuestion, validChoiceIndices } from "./quest-rich.js";
+import { richText, isChoiceQuestion, validChoiceIndices, answerImageIds, answerImagePath, appendAnswerImages, MAX_ANSWER_IMAGES, MAX_ANSWER_IMAGE_BYTES, ANSWER_IMAGE_TYPES } from "./quest-rich.js";
 import { collection, doc, getFirestore, onSnapshot, query, runTransaction, serverTimestamp, where } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
+import { getStorage, ref, uploadBytesResumable } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-storage.js";
 import { auth } from "./firebase.js";
 import { requireUser } from "./protected.js";
 
-const db = getFirestore(auth.app);
+const db = getFirestore(auth.app), storage = getStorage(auth.app);
 const $ = id => document.getElementById(id);
 const panel = $("student-quest");
 const drafts = new Map();
@@ -40,7 +41,9 @@ function sameQuestionVersion(question, answer) {
 function draftKey(id) { return `formQuestDraft-v1-${user.uid}-${today}-${id}`; }
 function persistDraft(id, draft) {
   drafts.set(id, draft);
-  try { sessionStorage.setItem(draftKey(id), JSON.stringify(draft)); } catch { /* In-memory drafts still work. */ }
+  // Local File objects are kept only in memory; uploaded IDs survive a reload.
+  const { pendingImages, ...storedDraft } = draft;
+  try { sessionStorage.setItem(draftKey(id), JSON.stringify(storedDraft)); } catch { /* In-memory drafts still work. */ }
 }
 function discardDraft(id) {
   drafts.delete(id);
@@ -51,6 +54,7 @@ function existingDraft(id) {
   try {
     const saved = JSON.parse(sessionStorage.getItem(draftKey(id)) || "null");
     if (saved && typeof saved.text === "string" && Number.isInteger(saved.choiceIndex) && Number.isInteger(saved.questionRevision) && Number.isInteger(saved.baseRevision)) {
+      saved.imageIds = answerImageIds(saved.imageIds); saved.pendingImages = [];
       drafts.set(id, saved); return saved;
     }
   } catch { /* Ignore a damaged or unavailable draft. */ }
@@ -60,6 +64,7 @@ function makeDraft(question) {
   const answer = answers.get(question.id);
   return { type: question.type, text: answer?.type === "short" ? answer.text : "", choiceIndex: sameQuestionVersion(question, answer) ? answer.choiceIndex : -1,
     choiceIndices: sameQuestionVersion(question, answer) && Array.isArray(answer.choiceIndices) ? [...answer.choiceIndices] : [],
+    imageIds: question.type === "short" && answer?.type === "short" ? answerImageIds(answer.imageIds) : [], pendingImages: [],
     questionRevision: question.revision, baseRevision: answer?.revision || 0, dirty: false };
 }
 function getDraft(question) {
@@ -67,10 +72,15 @@ function getDraft(question) {
   if (!draft) { draft = makeDraft(question); drafts.set(question.id, draft); }
   if (draft.questionRevision !== question.revision || draft.type !== question.type) {
     draft = { ...draft, type: question.type, questionRevision: question.revision, choiceIndex: -1, choiceIndices: [],
-      text: question.type === "short" && draft.type === "short" ? draft.text : "", dirty: true, questionChanged: true };
+      text: question.type === "short" && draft.type === "short" ? draft.text : "",
+      imageIds: question.type === "short" && draft.type === "short" ? answerImageIds(draft.imageIds) : [],
+      pendingImages: question.type === "short" && draft.type === "short" ? (draft.pendingImages || []) : [],
+      dirty: true, questionChanged: true };
     persistDraft(question.id, draft);
   }
   if (!Array.isArray(draft.choiceIndices)) draft.choiceIndices = [];
+  draft.imageIds = question.type === "short" ? answerImageIds(draft.imageIds) : [];
+  if (!Array.isArray(draft.pendingImages) || question.type !== "short") draft.pendingImages = [];
   return draft;
 }
 function message(text, success = false) {
@@ -116,7 +126,7 @@ function renderAnswerInput(question, draft) {
   } else {
     const field = node("div", undefined, "field");
     const label = node("label", "Your answer"); label.htmlFor = "student-short-answer";
-    const input = node("textarea"); input.id = "student-short-answer"; input.rows = 5; input.maxLength = 10000; input.required = true; input.value = draft.text;
+    const input = node("textarea"); input.id = "student-short-answer"; input.rows = 5; input.maxLength = 10000; input.value = draft.text;
     input.placeholder = "Write your answer…"; input.setAttribute("aria-describedby", "student-answer-hint");
     const hint = node("p", "You can use \\( x^2 \\) for inline math or $$ x^2 $$ for an equation.", "field-hint"); hint.id = "student-answer-hint";
     const preview = node("div", undefined, "student-answer-preview");
@@ -127,9 +137,81 @@ function renderAnswerInput(question, draft) {
       draft.text = input.value; draft.dirty = true; persistDraft(question.id, draft); message("");
       preview.hidden = !input.value.trim(); richText(previewBody, input.value);
     });
-    field.append(label, input, hint); host.append(field, preview);
+    field.append(label, input, hint); host.append(field, answerImageInput(question, draft), preview);
   }
 }
+function answerImageInput(question, draft) {
+  const section = node("div", undefined, "quest-answer-upload");
+  const label = node("label", "Answer pictures");
+  label.htmlFor = "student-answer-pictures";
+  const picker = node("input");
+  picker.type = "file"; picker.id = "student-answer-pictures";
+  picker.accept = ANSWER_IMAGE_TYPES.join(","); picker.multiple = true;
+  const total = () => draft.imageIds.length + draft.pendingImages.length;
+  picker.disabled = saving || total() >= MAX_ANSWER_IMAGES;
+  const hint = node("p", `Optional · Up to ${MAX_ANSWER_IMAGES} JPG, PNG or WebP pictures, 10 MB each. Submit text, pictures, or both. Pictures not yet uploaded must be reselected if you reload.`, "field-hint");
+  hint.id = "student-answer-picture-hint";
+  picker.setAttribute("aria-describedby", hint.id);
+  const gallery = node("div", undefined, "quest-answer-draft-images");
+  const removeButton = (action, index) => {
+    const b = node("button", "Remove picture", "button button-outline quest-answer-image-action");
+    b.type = "button"; b.disabled = saving;
+    b.setAttribute("aria-label", `Remove picture ${index + 1}`);
+    b.addEventListener("click", () => {
+      if (saving || hasMark(answers.get(question.id))) return;
+      action(); draft.dirty = true; persistDraft(question.id, draft); message(""); render();
+    });
+    return b;
+  };
+  draft.imageIds.forEach((id, index) => {
+    const card = node("div", undefined, "quest-answer-draft-card");
+    appendAnswerImages(card, storage, user.uid, question.id, [id]);
+    card.append(removeButton(() => draft.imageIds.splice(index, 1), index)); gallery.append(card);
+  });
+  draft.pendingImages.forEach((file, index) => {
+    const card = node("div", undefined, "quest-answer-draft-card");
+    const img = node("img", undefined, "quest-answer-image");
+    img.alt = `Selected picture ${draft.imageIds.length + index + 1}`;
+    const url = URL.createObjectURL(file);
+    const revoke = () => URL.revokeObjectURL(url);
+    img.addEventListener("load", revoke, { once: true });
+    img.addEventListener("error", () => {
+      revoke();
+      img.replaceWith(node("p", "Preview unavailable. Choose a supported image if needed.", "field-hint"));
+    }, { once: true });
+    img.src = url;
+    card.append(img, node("p", file.name, "field-hint"),
+      removeButton(() => draft.pendingImages.splice(index, 1), draft.imageIds.length + index));
+    gallery.append(card);
+  });
+  picker.addEventListener("change", () => {
+    if (saving || hasMark(answers.get(question.id))) return;
+    const files = [...picker.files]; picker.value = "";
+    if (!files.length) return;
+    if (total() + files.length > MAX_ANSWER_IMAGES) { message(`You can attach up to ${MAX_ANSWER_IMAGES} pictures.`); return; }
+    if (files.some(file => !ANSWER_IMAGE_TYPES.includes(file.type) || file.size <= 0 || file.size > MAX_ANSWER_IMAGE_BYTES)) {
+      message("Choose JPG, PNG or WebP pictures, each no larger than 10 MB."); return;
+    }
+    draft.pendingImages.push(...files); draft.dirty = true; persistDraft(question.id, draft); message(""); render();
+  });
+  section.append(label, picker, hint, gallery);
+  return section;
+}
+
+function uploadAnswerImage(account, question, file, index, total) {
+  const id = crypto.randomUUID();
+  const path = answerImagePath(account.uid, question.id, id);
+  const task = uploadBytesResumable(ref(storage, path), file, {
+    contentType: file.type, cacheControl: "private, no-store"
+  });
+  return new Promise((resolve, reject) => {
+    task.on("state_changed", snapshot => {
+      const percent = Math.round(snapshot.bytesTransferred / snapshot.totalBytes * 100);
+      if (user?.uid === account.uid && currentId === question.id) message(`Uploading picture ${index}/${total} · ${percent}%`);
+    }, reject, () => resolve(id));
+  });
+}
+
 function render() {
   if (!user || panel.hidden) return;
   const ready = questionsReady && answersReady && !failed;
@@ -178,6 +260,7 @@ function render() {
       ? (sameQuestionVersion(question, answer) ? `${String.fromCharCode(65 + answer.choiceIndex)}. ${question.options[answer.choiceIndex]}` : `Option ${String.fromCharCode(65 + answer.choiceIndex)} (earlier question version)`)
       : answer.text;
     richText($("student-answer-value"), value);
+    if (answer.type === "short") appendAnswerImages($("student-answer-value"), storage, user.uid, question.id, answer.imageIds);
   }
   $("student-quest-navigation").hidden = questions.length <= 1;
   $("student-quest-position").textContent = `${index + 1} / ${questions.length}`;
@@ -254,7 +337,7 @@ $("student-answer-form").addEventListener("submit", async event => {
   if (question.type === "multi" && !validChoiceIndices(draft.choiceIndices, question.options.length)) {
     message("Select at least one answer before submitting."); return;
   }
-  if (question.type === "short" && (!text || text.length > 10000)) { message("Enter an answer of up to 10,000 characters."); return; }
+  if (question.type === "short" && ((!text && !draft.imageIds.length && !draft.pendingImages.length) || text.length > 10000)) { message("Enter an answer or attach a picture (text limit: 10,000 characters)."); return; }
   const token = generation, account = user, day = today;
   const reference = doc(db, "users", account.uid, "dailyQuestAnswers", question.id);
   const expectedRevision = draft.baseRevision;
@@ -265,6 +348,22 @@ $("student-answer-form").addEventListener("submit", async event => {
   if (question.type === "multi") data.choiceIndices = [...draft.choiceIndices].sort((a, b) => a - b);
   saving = true; message("Submitting…"); render();
   try {
+    if (question.type === "short") {
+      const total = draft.pendingImages.length;
+      let uploaded = 0;
+      while (draft.pendingImages.length) {
+        const id = await uploadAnswerImage(account, question, draft.pendingImages[0], ++uploaded, total);
+        if (token !== generation || user?.uid !== account.uid) return;
+        if (hasMark(answers.get(question.id))) throw new Error("quest/marked");
+        if (bangkokDate() !== day) throw new Error("quest/day-ended");
+        draft.imageIds.push(id);
+        draft.pendingImages.shift();
+        persistDraft(question.id, draft);
+      }
+      if (draft.imageIds.length) data.imageIds = [...draft.imageIds];
+      if (token !== generation || user?.uid !== account.uid) return;
+      message("Submitting…");
+    }
     const saved = await runTransaction(db, async transaction => {
       const latestQuestion = await transaction.get(doc(db, "dailyQuestQuestions", question.id));
       const latestAnswer = await transaction.get(reference);
@@ -287,10 +386,13 @@ $("student-answer-form").addEventListener("submit", async event => {
   } catch (error) {
     if (token !== generation) return;
     if (error.markedAnswer) { answers.set(question.id, error.markedAnswer); discardDraft(question.id); }
+    if (error.message === "quest/marked") discardDraft(question.id);
     console.error("Could not submit quest answer.", error);
     message(error.message === "quest/marked" ? "Your teacher has marked this answer. It is now locked and cannot be edited."
+      : error.message === "quest/day-ended" ? "This quest day has ended. The answer was not submitted."
       : error.message === "quest/changed" ? "Your teacher changed this question. Review the updated question before submitting again."
       : error.message === "quest/answer-conflict" ? "Your answer was changed on another device. Copy any changes you want to keep, then cancel editing and reopen the saved answer."
+      : error.code?.startsWith("storage/") ? "A picture could not upload. Your draft is still here. Check your connection and Storage permissions, then try again."
       : error.code === "permission-denied" ? "Your answer was not submitted. Your draft is still here. Ask your teacher to check permissions for this question type."
       : "Your answer was not submitted. Your draft is still here. Check your connection and try again.");
   } finally {

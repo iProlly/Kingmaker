@@ -1,3 +1,5 @@
+import { getDownloadURL, ref } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-storage.js";
+
 // Shared by the question editor, student answers and teacher image enhancement.
 // All prose is inserted as text; only explicit HTTPS image URLs become images.
 export function isChoiceQuestion(type) { return type === "mcq" || type === "multi"; }
@@ -92,4 +94,74 @@ export function enhanceRecordImages(root) {
   }
   upgrade();
   return () => observer.disconnect();
+}
+
+
+// Answer attachments use separate immutable Storage objects, not image URLs in Firestore.
+export const MAX_ANSWER_IMAGES = 3;
+export const MAX_ANSWER_IMAGE_BYTES = 10 * 1024 * 1024;
+export const ANSWER_IMAGE_TYPES = ["image/jpeg", "image/png", "image/webp"];
+const answerImageIdPattern = /^[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}$/;
+export function answerImageIds(ids) {
+  if (!Array.isArray(ids)) return [];
+  return [...new Set(ids.filter(id => typeof id === "string" && answerImageIdPattern.test(id)))].slice(0, MAX_ANSWER_IMAGES);
+}
+export function answerImagePath(userId, questionId, imageId) {
+  if (!userId || !questionId || userId.includes("/") || questionId.includes("/") || !answerImageIdPattern.test(imageId)) {
+    throw new Error("Invalid answer image path");
+  }
+  return `daily-quest-answer-images/${userId}/${questionId}/${imageId}`;
+}
+export function appendAnswerImages(target, storage, userId, questionId, ids) {
+  const validIds = answerImageIds(ids);
+  if (!validIds.length) return;
+  const gallery = document.createElement("div");
+  gallery.className = "quest-answer-attachments";
+  validIds.forEach((id, index) => {
+    const figure = document.createElement("div");
+    figure.className = "quest-answer-attachment";
+    const status = document.createElement("p");
+    status.className = "field-hint";
+    status.setAttribute("role", "status");
+    status.textContent = `Loading picture ${index + 1}…`;
+    figure.append(status);
+    gallery.append(figure);
+    const load = async () => {
+      status.textContent = `Loading picture ${index + 1}…`;
+      try {
+        const url = await getDownloadURL(ref(storage, answerImagePath(userId, questionId, id)));
+        if (!figure.isConnected) return;
+        const image = document.createElement("img");
+        image.className = "quest-answer-image";
+        image.alt = `Answer picture ${index + 1}`;
+        image.decoding = "async";
+        image.referrerPolicy = "no-referrer";
+        const link = document.createElement("a");
+        link.href = url;
+        link.target = "_blank";
+        link.rel = "noopener noreferrer";
+        link.setAttribute("aria-label", `Open answer picture ${index + 1} at full size`);
+        link.append(image);
+        const caption = document.createElement("span");
+        caption.className = "field-hint";
+        caption.textContent = "Open full size";
+        link.append(caption);
+        image.addEventListener("error", showError, { once: true });
+        figure.replaceChildren(link);
+        image.src = url;
+      } catch { showError(); }
+    };
+    function showError() {
+      status.textContent = `Picture ${index + 1} could not load.`;
+      const retry = document.createElement("button");
+      retry.type = "button";
+      retry.className = "button button-outline quest-answer-image-action";
+      retry.textContent = "Retry picture";
+      retry.addEventListener("click", () => { figure.replaceChildren(status); load(); });
+      figure.replaceChildren(status, retry);
+    }
+    // Defer until the caller has appended the answer card to its document.
+    queueMicrotask(load);
+  });
+  target.append(gallery);
 }

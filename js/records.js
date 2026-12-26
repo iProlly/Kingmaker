@@ -1,4 +1,4 @@
-import { richText, isChoiceQuestion, validChoiceIndices } from "./quest-rich.js";
+import { richText, isChoiceQuestion, validChoiceIndices, appendAnswerImages } from "./quest-rich.js";
 import { collection, doc, getDocFromServer, getFirestore, onSnapshot, query, where } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-firestore.js";
 import { getDownloadURL, getStorage, ref } from "https://www.gstatic.com/firebasejs/12.18.0/firebase-storage.js";
 import { auth } from "./firebase.js";
@@ -73,7 +73,9 @@ function renderDay() {
           ? a.choiceIndices.map(i => `${String.fromCharCode(65 + i)}. ${q.options[i]}`).join("\n\n")
           : a.text || "Multiple answers submitted (earlier question version)"
         : sameVersion ? `${String.fromCharCode(65 + a.choiceIndex)}. ${q.options[a.choiceIndex] || ""}` : `Option ${String.fromCharCode(65 + a.choiceIndex)} from the earlier question version`;
-      richText(value, answerText || ""); box.append(value); article.append(box);
+      richText(value, answerText || "");
+      if (a.type === "short") appendAnswerImages(value, storage, user.uid, q.id, a.imageIds);
+      box.append(value); article.append(box);
       if (!sameVersion) article.append(node("p", "This question was updated after your submission. Your submitted answer and any marks still count.", "exam-edit-notice"));
       article.append(node("p", graded ? a.mark === "right" ? "✓ Right · 1 point" : "× Wrong · 0 points" : "Awaiting marking", graded ? `mark-result ${a.mark === "right" ? "mark-right" : "mark-wrong"}` : "field-hint"));
     } else article.append(node("p", "No answer submitted.", "field-hint"));
